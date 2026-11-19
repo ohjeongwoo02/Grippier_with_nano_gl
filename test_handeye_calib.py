@@ -37,6 +37,12 @@ def test_calib_poses_stay_safe():
         assert all(-180 <= a < 180 for a in p[3:])               # 각도 범위 정리됨 (178+15 → -167)
         assert not far_enough(p, base, mm=80, deg=16)             # 기준에서 크게 벗어나지 않음
     assert move_cmd(base).endswith(", 20, 80)")                  # 느린 속도로 명령
+    try:
+        move_cmd([*base[:2], 100.0, *base[3:]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("최저 높이보다 낮은 이동은 거부해야 함")
 
 
 def test_far_enough():

@@ -29,6 +29,9 @@ ROBOT_HOST, ROBOT_STATE_PORT = "192.168.100.111", 8001
 # 게이트웨이 스크립트 명령 포트 (Rodi RemoteCommand 플러그인이 쓰는 창구: 스크립트 한 줄 + \n → JSON ACK)
 ROBOT_CMD_PORT = 20001
 SLOW_V, SLOW_A = 20, 80  # moveLinear 최대 속도 mm/s, 가속도 mm/s^2 (기본값 100, 1000)
+SHOT_WAIT_S = 10  # 도착 후 사진 한 장마다 기다리는 시간
+Z_MAX = 398  # 플랜지 z 한계: 로봇이 z 405 이동을 거부함 (펜던트 작업 범위)
+Z_MIN = 132.7  # 플랜지 z 바닥: 검증에서 사용자가 정한 최저 높이 (툴 끝 z 42.7, 테이블 z -7.3 위 50 mm)
 
 
 def _axis(i, deg):
@@ -203,6 +206,7 @@ class RobotPose:
         self.sock = socket.create_connection((host, port), timeout=3)
         self.history = []  # (시각, [x y z rx ry rz])
         self.joints = None  # 최신 관절각 [base shoulder elbow wrist1 wrist2 wrist3] (도)
+        self.tool = None  # 최신 툴 끝(TCP) 좌표: 펜던트에 설정된 툴 기준
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -218,7 +222,7 @@ class RobotPose:
                 return
             *msgs, buf = (buf + d).split(b"\x0c")
             for m in msgs:
-                if b"motion/flange/position" not in m and b"motion/joint/position" not in m:
+                if not any(k in m for k in (b"motion/flange/position", b"motion/joint/position", b"motion/tool/position")):
                     continue
                 try:
                     j = json.loads(m)
@@ -226,9 +230,10 @@ class RobotPose:
                     if j.get("type") == "motion/joint/position":
                         self.joints = [float(p[k]) for k in ("base", "shoulder", "elbow", "wrist1", "wrist2", "wrist3")]
                         continue
-                    if j.get("type") != "motion/flange/position":
-                        continue
                     pose = [float(p[k]) for k in ("x", "y", "z", "rx", "ry", "rz")]
+                    if j.get("type") == "motion/tool/position":
+                        self.tool = pose
+                        continue
                 except (ValueError, KeyError, TypeError):  # 모양이 다른 메시지 하나 때문에 읽기가 죽지 않게
                     continue
                 self.history = self.history[-50:] + [(time.time(), pose)]
@@ -290,6 +295,8 @@ def send_script(line, timeout=10):
 
 def move_cmd(pose, v=SLOW_V, a=SLOW_A):
     x, y, z, rx, ry, rz = pose
+    if z < Z_MIN - 0.05:
+        raise ValueError(f"플랜지 z {z:.1f}가 최저 높이 {Z_MIN}보다 낮습니다.")
     return f"moveLinear('flange', {{x:{x:.2f}, y:{y:.2f}, z:{z:.2f}, rx:{rx:.2f}, ry:{ry:.2f}, rz:{rz:.2f}}}, {v}, {a})"
 
 
@@ -375,6 +382,7 @@ def robot_calib(timeout_per_move=60, poses=None):
     if base is None:
         raise RuntimeError("로봇이 멈춰 있지 않거나 좌표를 못 읽었습니다.")
     poses = poses or calib_poses(base)
+    poses = [[*p[:2], min(p[2], Z_MAX), *p[3:]] for p in poses]  # 한계 위 자세는 거부돼서 멈추므로 높이만 낮춘다
     cam = {"c": connect()}  # 끊기면 다시 연결해서 바꿔 끼운다
     st = {"frame": None, "status": "start", "abort": False, "done": False}
 
@@ -398,9 +406,14 @@ def robot_calib(timeout_per_move=60, poses=None):
     def go(target):
         """이동 명령 + 도착 확인. ACK가 늦어도 실제 도착으로 판단하고, 안 오면 같은 절대 목표를 한 번 더 보낸다."""
         for attempt in (1, 2):
+            start = robot.history[-1][1]
             try:
                 send_script(move_cmd(target))
             except socket.timeout:
+                # 작업 범위 밖 목표는 오류 없이 무시된다: 응답도 없고 전혀 안 움직였으면 거부로 보고 건너뛴다
+                if far_enough(start, target, mm=1.0, deg=0.5) and not far_enough(robot.history[-1][1], start, mm=1.0, deg=0.5):
+                    send_script("moveStop()")
+                    return None
                 print(f"로봇 응답 지연 (시도 {attempt}), 실제 이동 여부로 확인합니다", flush=True)
             if wait_arrive(target):
                 return True
@@ -429,14 +442,19 @@ def robot_calib(timeout_per_move=60, poses=None):
                     continue  # 이미 찍은 자세 (다시 실행할 때 중복 방지)
                 st["status"] = f"moving {i + 1}/{len(poses)}"
                 print(st["status"], flush=True)
-                if not go(pose):
+                ok = go(pose)
+                if ok is None:
+                    print(f"pose {i + 1} 건너뜀: 로봇이 거부 (작업 범위 밖)", flush=True)
+                    continue
+                if not ok:
                     if not st["abort"]:
                         st["status"] = f"timeout at pose {i + 1} -> stopped"
                         print(st["status"], flush=True)
                         send_script("moveStop()")
                         st["abort"] = True
                     break
-                time.sleep(0.5)
+                st["status"] = f"settling {SHOT_WAIT_S}s {i + 1}/{len(poses)}"
+                time.sleep(SHOT_WAIT_S)
                 st["status"] = f"capturing {i + 1}/{len(poses)}"
                 try:
                     save_sample(samples, robot.history[-1][1], *shoot_retry(), joints=robot.joints)
@@ -494,9 +512,138 @@ def robot_calib(timeout_per_move=60, poses=None):
     print(f"끝: {st['status']}, 샘플 {len(samples)}개", flush=True)
 
 
+def live_view():
+    """보기 전용 실시간 창: 카메라 2D + 보드 코너 + 로봇 플랜지 좌표. 로봇은 움직이지 않는다. 아무 키 = 종료."""
+    from camera_check import connect
+
+    camera, robot = connect(), RobotPose()
+    detector = cv2.aruco.CharucoDetector(BOARD)
+    try:
+        while True:
+            img = grab_2d(camera)
+            if img is None:
+                img = np.zeros((1024, 1280, 3), np.uint8)
+            corners, ids, _, _ = detector.detectBoard(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+            if ids is not None:
+                cv2.aruco.drawDetectedCornersCharuco(img, corners, ids, (0, 255, 0))
+            n = 0 if ids is None else len(ids)
+            p = robot.history[-1][1] if robot.history else [0] * 6
+            lines = [f"flange  x {p[0]:8.1f}  y {p[1]:8.1f}  z {p[2]:8.1f}",
+                     f"        rx {p[3]:7.1f}  ry {p[4]:7.1f}  rz {p[5]:7.1f}",
+                     f"board corners: {n} / {(SQUARES_X - 1) * (SQUARES_Y - 1)}", "any key = close"]
+            for k, t in enumerate(lines):
+                cv2.putText(img, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 5)
+                cv2.putText(img, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+            cv2.imshow("Camera view", cv2.resize(img, None, fx=0.6, fy=0.6))
+            if cv2.waitKey(50) != -1 or cv2.getWindowProperty("Camera view", cv2.WND_PROP_VISIBLE) < 1:
+                break
+    finally:
+        cv2.destroyAllWindows()
+        camera.disconnect()
+
+
+def verify(hover=50.0, corner=(3, 2)):
+    """실물 검증: 보드의 칸 모서리 하나를 로봇 좌표로 바꿔, 툴 끝이 그 위 hover mm에 서도록 이동.
+    목표를 사진에 표시해 보여주고 ENTER를 눌러야 움직인다. ESC = 취소/정지. 이동 후 제자리 (돌아가지 않음)."""
+    from camera_check import connect
+    from mecheye.area_scan_3d_camera import Frame2DAnd3D
+
+    calib = json.loads(RESULT.read_text())
+    robot = RobotPose()
+    time.sleep(1.5)
+    start, joints, tool = robot.still_pose(), robot.joints, robot.tool
+    if start is None or tool is None:
+        raise RuntimeError("로봇이 멈춰 있지 않거나 좌표를 못 읽었습니다.")
+    conv = "Rz*Ry*Rx (deg)"  # 로봇 펜던트 표기 (캘리브레이션 선택과 별개로 이동 명령은 이 표기)
+    tip = (np.linalg.inv(pose_to_T(start, conv)) @ [*tool[:3], 1])[:3]  # 플랜지 기준 툴 끝 위치
+
+    camera = connect()
+    try:
+        frame = Frame2DAnd3D()
+        if not camera.capture_2d_and_3d(frame).is_ok():
+            raise RuntimeError("촬영 실패")
+        tpc = frame.get_textured_point_cloud()
+        img, cloud = tpc.colors().copy(), tpc.vertices()
+    finally:
+        camera.disconnect()
+    T, rms = board_pose(img, cloud)
+    p_cam = (T @ [corner[0] * SQUARE_MM, corner[1] * SQUARE_MM, 0, 1])[:3]
+    target = cam_to_base(p_cam, start, calib, joints)
+    d = np.linalg.norm(np.nan_to_num(cloud, nan=1e9) - p_cam, axis=2)  # 내부 파라미터 없이: 가장 가까운 3D 점의 픽셀
+    v, u = np.unravel_index(np.argmin(d), d.shape)
+
+    R = pose_to_T([0, 0, 0, 180, 0, start[5]], conv)[:3, :3]  # 툴이 똑바로 아래를 보게
+    flange = target + [0, 0, hover] - R @ tip
+    goal = [flange[0], flange[1], max(flange[2], Z_MIN), 180.0, 0.0, start[5]]  # 최저 높이 아래로는 안 감
+    if goal[2] > Z_MAX:
+        raise RuntimeError(f"목표 플랜지 z {goal[2]:.1f}가 한계 {Z_MAX}를 넘습니다.")
+    Path("captures").mkdir(exist_ok=True)
+    rec = {"start": start, "joints": joints, "tool_tip_in_flange": tip.tolist(), "corner": corner,
+           "target_base": target.tolist(), "flange_goal": goal, "hover_mm": hover, "board_rms": rms}
+    Path("captures/verify_target.json").write_text(json.dumps(rec, indent=1))
+
+    cv2.drawMarker(img, (int(u), int(v)), (0, 0, 255), cv2.MARKER_CROSS, 80, 4)
+    cv2.circle(img, (int(u), int(v)), 30, (0, 0, 255), 4)
+    cv2.imwrite("captures/verify_target.png", img)
+    st = {"status": "ENTER = move   ESC = cancel", "moving": False, "done": False}
+
+    def move():
+        try:
+            send_script(move_cmd(goal), timeout=15)
+        except socket.timeout:
+            pass  # 실제 도착 여부로 판단
+        except Exception as e:
+            st["status"] = f"error: {e}"
+            st["done"] = True
+            return
+        end = time.time() + 60
+        while time.time() < end and st["moving"]:
+            if not far_enough(robot.history[-1][1], goal, mm=1.0, deg=0.5) and robot.still_pose():
+                st["status"] = "ARRIVED - check tool tip vs red mark. any key = close"
+                break
+            time.sleep(0.2)
+        else:
+            if st["moving"]:
+                send_script("moveStop()")
+                st["status"] = "did not arrive (rejected?) -> stopped. any key = close"
+        st["done"] = True
+
+    try:
+        while True:
+            show = img.copy()
+            p = robot.history[-1][1]
+            lines = [f"target corner ({corner[0]},{corner[1]}) base x {target[0]:.1f} y {target[1]:.1f} z {target[2]:.1f}",
+                     f"tool tip stops {hover:.0f} mm above it",
+                     f"flange goal  x {goal[0]:.1f} y {goal[1]:.1f} z {goal[2]:.1f}",
+                     f"flange now   x {p[0]:.1f} y {p[1]:.1f} z {p[2]:.1f}", st["status"]]
+            for k, t in enumerate(lines):
+                cv2.putText(show, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 5)
+                cv2.putText(show, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255) if k < 4 else (0, 128, 255), 2)
+            cv2.imshow("Verify", cv2.resize(show, None, fx=0.6, fy=0.6))
+            key = cv2.waitKey(100)
+            closed = cv2.getWindowProperty("Verify", cv2.WND_PROP_VISIBLE) < 1
+            if st["moving"] and not st["done"] and (key == 27 or closed):
+                st["moving"] = False
+                send_script("moveStop()")
+                st["status"] = "STOPPED by ESC. any key = close"
+                st["done"] = True
+            elif not st["moving"] and key in (13, 10):
+                st["moving"], st["status"] = True, "moving slowly ... ESC = STOP"
+                threading.Thread(target=move, daemon=True).start()
+            elif closed or (key != -1 and (st["done"] or (key == 27 and not st["moving"]))):
+                break
+    finally:
+        cv2.destroyAllWindows()
+    print(f"검증 목표 {np.round(target, 1)}, 플랜지 목표 {np.round(goal, 1)}, 결과: {st['status']}")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd == "board":
+    if cmd == "view":
+        live_view()
+    elif cmd == "verify":
+        verify()
+    elif cmd == "board":
         px = 10  # 10 px/mm ≈ 254 dpi
         img = BOARD.generateImage((int(SQUARES_X * SQUARE_MM * px), int(SQUARES_Y * SQUARE_MM * px)))
         # marginSize를 쓰면 보드가 줄어들어 칸 크기가 틀어지므로 흰 여백은 바깥에 따로 붙인다
