@@ -25,7 +25,7 @@ BOARD = cv2.aruco.CharucoBoard((SQUARES_X, SQUARES_Y), SQUARE_MM, MARKER_MM,
                                cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_100))
 SAMPLES, RESULT = Path("calib_samples.json"), Path("handeye.json")
 # 로봇 내부 상태 스트림 (공식 문서 없음: 접속하면 JSON이 \x0c로 구분돼 흘러나오는 걸 읽기만 확인함)
-ROBOT_HOST, ROBOT_STATE_PORT = "192.168.10.100", 8001
+ROBOT_HOST, ROBOT_STATE_PORT = "192.168.100.111", 8001
 # 게이트웨이 스크립트 명령 포트 (Rodi RemoteCommand 플러그인이 쓰는 창구: 스크립트 한 줄 + \n → JSON ACK)
 ROBOT_CMD_PORT = 20001
 SLOW_V, SLOW_A = 20, 80  # moveLinear 최대 속도 mm/s, 가속도 mm/s^2 (기본값 100, 1000)
