@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from handeye_calib import (BOARD, SQUARE_MM, _axis, board_pose, calib_poses, cam_to_base, euler_zyx, far_enough,
+from handeye_calib import (BOARD, in_area, screw_type, SQUARE_MM, _axis, board_pose, calib_poses, cam_to_base, euler_zyx, far_enough,
                            lookat_poses, move_cmd, pose_to_T, solve)
 
 
@@ -120,7 +120,21 @@ def test_board_pose_on_flat_cloud():
     assert abs(T[2, 2]) > 0.99 and abs(T[2, 3] - 500) < 1, T
 
 
+def test_in_area():
+    area = {"T_base_board": pose_to_T([300, -100, -7, 0, 0, 90], "Rz*Ry*Rx (deg)").tolist(), "size_mm": [168, 120]}
+    # 보드가 90° 돌아 있음: 보드 u축 = 베이스 +y, v축 = 베이스 -x
+    pts = [[300 - 60, -100 + 84, 0], [300 + 5, -100 + 84, 0], [300 - 60, -100 - 5, -7], [300 - 125, -100 + 170, 0]]
+    assert in_area(pts, area).tolist() == [True, False, False, False]
+
+
+def test_screw_type():
+    assert screw_type(15.1) == "M4" and screw_type(19.2) == "M3"
+    assert screw_type(17.0) == "?"  # 애매하면 분류하지 않음
+
+
 if __name__ == "__main__":
+    test_in_area()
+    test_screw_type()
     test_far_enough()
     test_calib_poses_stay_safe()
     test_euler_zyx_roundtrip()

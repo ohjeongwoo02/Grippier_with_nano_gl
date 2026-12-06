@@ -24,6 +24,7 @@ SQUARE_MM, MARKER_MM = 24.0, 17.6  # 인쇄된 실제 크기 (80% 인쇄: 30x0.8
 BOARD = cv2.aruco.CharucoBoard((SQUARES_X, SQUARES_Y), SQUARE_MM, MARKER_MM,
                                cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_100))
 SAMPLES, RESULT = Path("calib_samples.json"), Path("handeye.json")
+AREA = Path("work_area.json")  # 작업 영역 = 캘리브레이션 때 보드가 있던 사각형 (베이스 좌표)
 # 로봇 내부 상태 스트림 (공식 문서 없음: 접속하면 JSON이 \x0c로 구분돼 흘러나오는 걸 읽기만 확인함)
 ROBOT_HOST, ROBOT_STATE_PORT = "192.168.100.111", 8001
 # 게이트웨이 스크립트 명령 포트 (Rodi RemoteCommand 플러그인이 쓰는 창구: 스크립트 한 줄 + \n → JSON ACK)
@@ -637,8 +638,106 @@ def verify(hover=50.0, corner=(3, 2)):
     print(f"검증 목표 {np.round(target, 1)}, 플랜지 목표 {np.round(goal, 1)}, 결과: {st['status']}")
 
 
+def board_in_base(sample, calib):
+    """샘플 하나에서 보드 자세 (베이스 ← 보드). 보정값(base_offset_mm) 포함."""
+    T = mount_T(sample, calib["convention"], calib.get("q6_sign", 0)) @ np.array(calib["T_flange_cam"]) @ np.array(sample["T_cam_board"])
+    T[:3, 3] += calib.get("base_offset_mm", [0, 0, 0])
+    return T
+
+
+def in_area(p_base, area):
+    """베이스 좌표 점들 (N,3) → 작업 영역(보드 사각형) 안인지 (N,) bool. 높이는 보지 않는다."""
+    T = np.linalg.inv(np.array(area["T_base_board"]))
+    uv = np.asarray(p_base, float) @ T[:3, :3].T + T[:3, 3]
+    w, h = area["size_mm"]
+    return (uv[:, 0] >= 0) & (uv[:, 0] <= w) & (uv[:, 1] >= 0) & (uv[:, 1] <= h)
+
+
+# 나사 종류: 2026-11-19 실측 (누운 상태, 머리 포함 길이). M4 14.8~15.3 mm, M3 19.0~19.3 mm.
+# 높이(머리 굵기)는 촬영마다 8.2~10.5 mm로 흔들려 겹치므로 쓰지 않는다.
+# shortcut: 지금 가진 나사 두 종류의 길이 차이로만 구분, 다른 길이의 M3/M4가 섞이면 굵기 측정으로 바꿀 것
+M4_MAX_LEN_MM, M3_MIN_LEN_MM = 16.5, 17.5
+
+
+def screw_type(length):
+    """M3 / M4 / ? (애매한 길이는 잘못 분류하지 않도록 '?')."""
+    return "M4" if length < M4_MAX_LEN_MM else "M3" if length > M3_MIN_LEN_MM else "?"
+
+
+def object_length(cloud, height, bbox, Tbc, min_height):
+    """물체 픽셀들을 베이스 좌표로 바꿔 바닥면(xy)에서 가장 긴 방향의 길이 (mm)."""
+    x, y, w, h = bbox
+    sel = np.zeros(height.shape, bool)
+    sel[y:y + h, x:x + w] = np.nan_to_num(height[y:y + h, x:x + w]) > min_height
+    P = cloud[sel]
+    P = P[np.isfinite(P).all(1)]
+    xy = (P @ Tbc[:3, :3].T)[:, :2]
+    xy -= xy.mean(0)
+    return float(np.ptp(xy @ np.linalg.eigh(np.cov(xy.T))[1][:, -1]))
+
+
+def area_view(min_height=2.0):
+    """작업 영역(보드가 있던 사각형)을 화면에 초록 테두리로 그리고, 물체(나사)가 안(초록)/밖(빨강)인지 표시.
+    영역은 처음 실행 때 calib_samples.json 첫 샘플로 work_area.json에 저장 → 보드를 치워도 된다. 로봇은 안 움직인다."""
+    from camera_check import connect, find_objects
+    from mecheye.area_scan_3d_camera import Frame2DAnd3D
+
+    calib = json.loads(RESULT.read_text())
+    if not AREA.exists():
+        T = board_in_base(json.loads(SAMPLES.read_text())[0], calib)
+        AREA.write_text(json.dumps({"T_base_board": T.tolist(), "size_mm": [SQUARES_X * SQUARE_MM, SQUARES_Y * SQUARE_MM]}, indent=1))
+    area = json.loads(AREA.read_text())
+    robot, camera = RobotPose(), connect()
+    time.sleep(1.5)
+    try:
+        while True:
+            frame = Frame2DAnd3D()
+            if not camera.capture_2d_and_3d(frame).is_ok():
+                continue
+            tpc = frame.get_textured_point_cloud()
+            img, cloud = tpc.colors().copy(), tpc.vertices()
+            Tbc = mount_T({"pose": robot.history[-1][1], "joints": robot.joints}, calib["convention"],
+                          calib.get("q6_sign", 0)) @ np.array(calib["T_flange_cam"])
+            off = np.asarray(calib.get("base_offset_mm", [0, 0, 0]), float)
+            pts = np.nan_to_num(cloud.reshape(-1, 3), nan=1e9)  # 무효 점은 영역 밖으로
+            mask = in_area(pts @ Tbc[:3, :3].T + Tbc[:3, 3] + off, area).reshape(cloud.shape[:2]).astype(np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                cv2.drawContours(img, [max(contours, key=cv2.contourArea)], -1, (0, 255, 0), 4)
+            try:
+                objects, height = find_objects(cloud, min_height)
+            except RuntimeError:
+                objects = []
+            n_in = 0
+            for o in objects:
+                p = (Tbc @ np.append(o["center_mm"], 1))[:3] + off
+                inside = bool(in_area([p], area)[0])
+                n_in += inside
+                kind = screw_type(object_length(cloud, height, o["bbox_px"], Tbc, min_height))
+                x, y, w, h = o["bbox_px"]
+                color = (0, 0, 255) if not inside else {"M3": (255, 160, 0), "M4": (0, 200, 0)}.get(kind, (0, 200, 255))
+                cv2.rectangle(img, (x, y), (x + w, y + h), color, 3)
+                cv2.putText(img, kind if inside else f"{kind} OUT", (x, max(y - 8, 20)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
+            lines = [f"work area (green) - objects in: {n_in}  out: {len(objects) - n_in}",
+                     "M3 = blue  M4 = green  ? = unsure  OUT = red", "any key = close"]
+            for k, t in enumerate(lines):
+                cv2.putText(img, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 5)
+                cv2.putText(img, t, (20, 40 + 38 * k), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+            cv2.imshow("Work area", cv2.resize(img, None, fx=0.6, fy=0.6))
+            if cv2.waitKey(200) != -1 or cv2.getWindowProperty("Work area", cv2.WND_PROP_VISIBLE) < 1:
+                break
+    finally:
+        cv2.destroyAllWindows()
+        camera.disconnect()
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "area":
+        area_view()
+        return
     if cmd == "view":
         live_view()
     elif cmd == "verify":

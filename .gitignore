@@ -1,3 +1,8 @@
 captures/
 .venv/
 __pycache__/
+한화로봇 stl 파일/
+.omc/
+cad/.omc/
+cad/tmp/
+*_prev.json

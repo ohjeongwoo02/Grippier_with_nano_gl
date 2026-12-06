@@ -35,7 +35,7 @@ def fit_plane(pts, iters=200, tol=3.0, seed=0):
     return n, d
 
 
-def find_objects(cloud):
+def find_objects(cloud, min_height=MIN_HEIGHT_MM):
     """정렬된 포인트클라우드 (H, W, 3) mm → 물체 목록과 라벨 이미지."""
     valid = np.isfinite(cloud).all(axis=2) & (cloud[..., 2] > 0)
     if np.count_nonzero(valid) < 100:
@@ -44,7 +44,7 @@ def find_objects(cloud):
 
     height = np.full(valid.shape, np.nan, np.float32)
     height[valid] = cloud[valid] @ n + d
-    mask = (np.nan_to_num(height) > MIN_HEIGHT_MM).astype(np.uint8)
+    mask = (np.nan_to_num(height) > min_height).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
